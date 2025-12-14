@@ -14,6 +14,7 @@ WE_COM_BASE_URL = os.getenv("WE_COM_BASE_URL", "")
 TOKEN_ENDPOINT = f"{WE_COM_BASE_URL}/gettoken"
 KF_SYNC_ENDPOINT = f"{WE_COM_BASE_URL}/kf/sync_msg"
 KF_SEND_ENDPOINT = f"{WE_COM_BASE_URL}/kf/send_msg"
+MEDIA_UPLOAD_ENDPOINT = f"{WE_COM_BASE_URL}/media/upload"
 
 # ---- 通用配置 ----
 ACCESS_TOKEN_SKEW_SECONDS = 60  # 提前刷新 access_token 的秒数

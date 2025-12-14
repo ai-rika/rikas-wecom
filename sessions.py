@@ -1,8 +1,9 @@
 import time
 import httpx
-from typing import Dict, Set, List, Tuple
+from typing import Dict, Set, List, Tuple, Any
+
 from utils import logger
-from messages import send_kf_reply
+from messages import send_kf_reply, send_kf_payload
 from llm import call_ai
 from access_token import get_corp_access_token
 
@@ -55,8 +56,6 @@ async def fetch_kf_messages(open_kfid: str, token: str) -> dict:
         resp = await client.post(KF_SYNC_ENDPOINT, params=params, json=payload)
         data = resp.json()
 
-    # logger.info("sync_msg response: %s", data)
-
     if data.get("errcode") != 0:
         logger.error("sync_msg failed: %s", data)
         return data
@@ -66,6 +65,7 @@ async def fetch_kf_messages(open_kfid: str, token: str) -> dict:
         CURSOR_CACHE[open_kfid] = next_cursor
 
     return data
+
 
 async def handle_session_event(open_kfid: str, event_item: dict) -> None:
     """处理会话事件：进入会话、发送失败等。"""
@@ -98,6 +98,44 @@ async def handle_session_event(open_kfid: str, event_item: dict) -> None:
         logger.info("Unhandled session event type: %s", event_type)
 
 
+def _build_hint_payload_from_customer_item(item: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    把 sync_msg 的 item（客户侧非文本消息）转换成一个 ProcessedMessagePayload-ish，
+    让 send_kf_payload 按 content_type 生成提示文本。
+    说明：当前没有上传接口，所以只要能区分类型即可，content 可为空或直接透传子结构。
+    """
+    msg_type = (item.get("msgtype") or "").lower()
+
+    # 统一映射：我们内部用 content_type 这些值
+    mapping = {
+        "image": "image",
+        "voice": "audio",   # 企业微信里通常叫 voice，这里归一成 audio
+        "audio": "audio",
+        "video": "video",
+        "file": "file",
+        "location": "location",
+        "link": "link",
+        "miniprogram": "miniprogram",
+        "msgmenu": "msgmenu",
+    }
+    content_type = mapping.get(msg_type, msg_type or "unknown")
+
+    # item 里通常会有同名子结构：item["image"]/item["voice"]/...
+    # 没有也没关系，messages.py 会生成缺省提示
+    content = item.get(msg_type)
+    if not isinstance(content, dict):
+        content = {}
+
+    # 你标准里有 original_type（MIME），WeCom sync_msg 不一定给，我们先尽量取
+    original_type = content.get("mime_type") or content.get("type") or ""
+
+    return {
+        "content_type": content_type,
+        "original_type": original_type,
+        "content": content,
+        "description": f"customer_{content_type}",
+    }
+
 
 async def process_sync_msg_list(open_kfid: str, msg_list: List[dict]) -> None:
     """处理 sync_msg 返回的 msg_list。"""
@@ -119,19 +157,29 @@ async def process_sync_msg_list(open_kfid: str, msg_list: List[dict]) -> None:
             continue
         remember_processed_msg(msgid)
 
-        # 文本消息，来自客户
-        if msg_type == "text" and origin == ORIGIN_CUSTOMER:
-            external_userid = item["external_userid"]
-            content = item["text"]["content"]
+        # ========== 客户消息 ==========
+        if origin == ORIGIN_CUSTOMER:
+            external_userid = item.get("external_userid")
 
-            logger.info("User %s says: %s", external_userid, content)
+            # 文本消息 -> LLM -> 返回 payload/str -> send_kf_payload（messages.py 会兜底）
+            if msg_type == "text":
+                content = item["text"]["content"]
+                logger.info("User %s says: %s", external_userid, content)
 
-            reply = await call_ai(external_userid, content)
-            await send_kf_reply(open_kfid, external_userid, reply)
+                reply_payload = await call_ai(external_userid, content)
+                await send_kf_payload(open_kfid, external_userid, reply_payload)
+                continue
 
-        # 会话事件，来自系统
-        elif msg_type == "event" and origin == ORIGIN_SYSTEM:
+            # 非文本消息：按类型直接回提示（不走 LLM）
+            logger.info("Customer non-text message: type=%s user=%s", msg_type, external_userid)
+            hint_payload = _build_hint_payload_from_customer_item(item)
+            await send_kf_payload(open_kfid, external_userid, hint_payload)
+            continue
+
+        # ========== 系统事件 ==========
+        if msg_type == "event" and origin == ORIGIN_SYSTEM:
             await handle_session_event(open_kfid, item)
+            continue
 
-        else:
-            logger.info("Unhandled message type=%s, origin=%s", msg_type, origin)
+        # 其他情况
+        logger.info("Unhandled message type=%s, origin=%s", msg_type, origin)
